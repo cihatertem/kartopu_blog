@@ -11,7 +11,7 @@ from core.models import SiteSettings
 from .forms import NewsletterEmailForm
 from .models import Subscriber, SubscriberStatus
 from .services import send_subscribe_confirmation, send_unsubscribe_confirmation
-from .tokens import parse_token
+from .tokens import is_form_timestamp_valid, parse_token
 
 
 @ratelimit(key="ip", rate="3/m", block=True)
@@ -23,16 +23,24 @@ def subscribe_request(request):
     if request.method != "POST":
         return redirect("/")
 
-    form = NewsletterEmailForm(request.POST)
-    if not form.is_valid():
-        messages.error(request, "Lütfen geçerli bir e-posta adresi girin.")
-        return redirect(get_safe_referer(request))
-
-    if bool(form.cleaned_data.get("name")):
+    raw_name = request.POST.get("name", "")
+    if raw_name:
         messages.success(
             request,
             "Aboneliğiniz alınmıştır. Lütfen gelen kutunuzu kontrol edin.",
         )
+        return redirect(get_safe_referer(request))
+
+    if not is_form_timestamp_valid(request.POST.get("ts")):
+        messages.error(
+            request,
+            "İsteğiniz doğrulanamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.",
+        )
+        return redirect(get_safe_referer(request))
+
+    form = NewsletterEmailForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, "Lütfen geçerli bir e-posta adresi girin.")
         return redirect(get_safe_referer(request))
 
     email = form.cleaned_data["email"].lower()

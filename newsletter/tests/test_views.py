@@ -1,14 +1,23 @@
+import re
+import time
 from unittest.mock import patch
 
 from django.contrib.messages import get_messages
 from django.core import signing
+from django.template.loader import render_to_string
 from django.test import Client, RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from core.models import SiteSettings
 from newsletter.models import Subscriber, SubscriberStatus
-from newsletter.tokens import make_token
+from newsletter.tokens import (
+    DEFAULT_MAX_FORM_SUBMIT_SECONDS,
+    DEFAULT_MIN_FORM_SUBMIT_SECONDS,
+    is_form_timestamp_valid,
+    make_form_timestamp_token,
+    make_token,
+)
 
 
 @override_settings(SECURE_SSL_REDIRECT=False, RATELIMIT_ENABLE=False)
@@ -19,6 +28,11 @@ class NewsletterSubscribeViewTest(TestCase):
         self.site_settings = SiteSettings.get_settings()
         self.site_settings.is_newsletter_enabled = True
         self.site_settings.save()
+
+    def _valid_ts(self) -> str:
+        return make_form_timestamp_token(
+            now=time.time() - (DEFAULT_MIN_FORM_SUBMIT_SECONDS + 2)
+        )
 
     def test_get_method_redirects(self):
         response = self.client.get(self.url)
@@ -37,7 +51,9 @@ class NewsletterSubscribeViewTest(TestCase):
 
     def test_invalid_form(self):
         response = self.client.post(
-            self.url, {"email": "invalid-email"}, HTTP_REFERER="/some-page/"
+            self.url,
+            {"email": "invalid-email", "ts": self._valid_ts()},
+            HTTP_REFERER="/some-page/",
         )
 
         self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
@@ -46,7 +62,9 @@ class NewsletterSubscribeViewTest(TestCase):
         self.assertEqual(str(messages[0]), "Lütfen geçerli bir e-posta adresi girin.")
 
     def test_invalid_form_no_referer(self):
-        response = self.client.post(self.url, {"email": "invalid-email"})
+        response = self.client.post(
+            self.url, {"email": "invalid-email", "ts": self._valid_ts()}
+        )
 
         self.assertRedirects(response, "/", fetch_redirect_response=False)
         messages = list(get_messages(response.wsgi_request))
@@ -70,13 +88,139 @@ class NewsletterSubscribeViewTest(TestCase):
         self.assertEqual(Subscriber.objects.count(), 0)
 
     @patch("newsletter.views.send_subscribe_confirmation")
+    def test_honeypot_whitespace_only(self, mock_send):
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com", "name": "   ", "ts": self._valid_ts()},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "Aboneliğiniz alınmıştır. Lütfen gelen kutunuzu kontrol edin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    @patch("newsletter.views.send_subscribe_confirmation")
+    def test_honeypot_over_max_length(self, mock_send):
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com", "name": "a" * 150, "ts": self._valid_ts()},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "Aboneliğiniz alınmıştır. Lütfen gelen kutunuzu kontrol edin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    @patch("newsletter.views.send_subscribe_confirmation")
+    def test_missing_timestamp_rejected(self, mock_send):
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com"},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "İsteğiniz doğrulanamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    @patch("newsletter.views.send_subscribe_confirmation")
+    def test_invalid_timestamp_rejected(self, mock_send):
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com", "ts": "invalid-token"},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "İsteğiniz doğrulanamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    @patch("newsletter.views.send_subscribe_confirmation")
+    def test_too_fast_timestamp_rejected(self, mock_send):
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com", "ts": make_form_timestamp_token()},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "İsteğiniz doğrulanamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    @patch("newsletter.views.send_subscribe_confirmation")
+    def test_expired_timestamp_rejected(self, mock_send):
+        expired_ts = make_form_timestamp_token(
+            now=time.time() - DEFAULT_MAX_FORM_SUBMIT_SECONDS - 10
+        )
+        response = self.client.post(
+            self.url,
+            {"email": "test@example.com", "ts": expired_ts},
+            HTTP_REFERER="/some-page/",
+        )
+
+        self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
+        messages = list(get_messages(response.wsgi_request))
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(
+            str(messages[0]),
+            "İsteğiniz doğrulanamadı. Lütfen birkaç saniye bekleyip tekrar deneyin.",
+        )
+        self.assertEqual(Subscriber.objects.count(), 0)
+        mock_send.assert_not_called()
+
+    def test_sidebar_widget_renders_signed_timestamp(self):
+        html = render_to_string(
+            "includes/sidebar_newsletter_widget.html",
+            {"site_settings": self.site_settings},
+        )
+        match = re.search(
+            r'<input\s+type="hidden"\s+name="ts"\s+value="([^"]+)"\s*/>',
+            html,
+        )
+        self.assertIsNotNone(match)
+        ts_value = match.group(1)
+        self.assertTrue(is_form_timestamp_valid(ts_value, min_age=0))
+
+    @patch("newsletter.views.send_subscribe_confirmation")
     def test_already_active_subscriber(self, mock_send):
         Subscriber.objects.create(
             email="test@example.com", status=SubscriberStatus.ACTIVE
         )
 
         response = self.client.post(
-            self.url, {"email": "test@example.com"}, HTTP_REFERER="/some-page/"
+            self.url,
+            {"email": "test@example.com", "ts": self._valid_ts()},
+            HTTP_REFERER="/some-page/",
         )
 
         self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
@@ -88,7 +232,9 @@ class NewsletterSubscribeViewTest(TestCase):
     @patch("newsletter.views.send_subscribe_confirmation")
     def test_new_subscriber(self, mock_send):
         response = self.client.post(
-            self.url, {"email": "test@example.com"}, HTTP_REFERER="/some-page/"
+            self.url,
+            {"email": "test@example.com", "ts": self._valid_ts()},
+            HTTP_REFERER="/some-page/",
         )
 
         self.assertRedirects(response, "/some-page/", fetch_redirect_response=False)
