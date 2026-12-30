@@ -78,7 +78,7 @@ class ServicesEdgeCaseTests(TestCase):
     ) -> None:
         """Test fetch_yahoo_finance_price when price request raises an exception."""
         mock_ticker = MagicMock()
-        mock_ticker.fast_info.get.side_effect = Exception("API error")
+        mock_ticker.info.get.side_effect = Exception("API error")
         mock_get_ticker.return_value = mock_ticker
 
         res = fetch_yahoo_finance_price("AAPL")

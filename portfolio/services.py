@@ -14,6 +14,11 @@ from core.decorators import log_exceptions
 logger = logging.getLogger(__name__)
 
 YF_API_TIMEOUT = 10
+YF_PRICE_INFO_KEYS: tuple[str, ...] = (
+    "regularMarketPrice",
+    "currentPrice",
+    "previousClose",
+)
 
 
 def calculate_xirr(cash_flows: list[tuple[date, Decimal]]) -> float | None:
@@ -127,11 +132,17 @@ def _get_history(ticker: yf.Ticker, start: date, end: date):
 
 
 @log_exceptions(default=None, message="Yahoo Finance price lookup failed.")
-def _get_price(ticker: yf.Ticker):
-    price = ticker.fast_info.get("last_price")
-    if price is None:
-        price = ticker.info.get("regularMarketPrice")
-    return price
+def _get_price(ticker: yf.Ticker) -> float | int | Decimal | None:
+    info = ticker.info
+    if not info:
+        return None
+
+    for key in YF_PRICE_INFO_KEYS:
+        price = info.get(key)
+        if price is not None:
+            return price
+
+    return None
 
 
 @log_exceptions(

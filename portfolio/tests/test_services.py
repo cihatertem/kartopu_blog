@@ -490,29 +490,61 @@ class YahooFinanceHelperTests(TestCase):
 
         self.assertIsNone(result)
 
-    def test_get_price_prefers_fast_info_last_price(self):
-        ticker = MagicMock()
-        ticker.fast_info = {"last_price": 123.45}
-        ticker.info = {"regularMarketPrice": 999.99}
+    def test_get_price_prefers_info_regular_market_price(self):
+        class InfoOnlyTicker:
+            info = {
+                "regularMarketPrice": 123.45,
+                "currentPrice": 999.99,
+                "previousClose": 100.0,
+            }
 
-        result = _get_price(ticker)
+            @property
+            def fast_info(self):
+                raise AssertionError("fast_info should not be accessed")
+
+        result = _get_price(InfoOnlyTicker())
 
         self.assertEqual(result, 123.45)
 
-    def test_get_price_falls_back_to_info_regular_market_price(self):
+    def test_get_price_falls_back_to_current_price(self):
         ticker = MagicMock()
-        ticker.fast_info = {"last_price": None}
-        ticker.info = {"regularMarketPrice": 456.78}
+        ticker.info = {
+            "regularMarketPrice": None,
+            "currentPrice": 456.78,
+            "previousClose": 400.0,
+        }
 
         result = _get_price(ticker)
 
         self.assertEqual(result, 456.78)
 
+    def test_get_price_falls_back_to_previous_close(self):
+        ticker = MagicMock()
+        ticker.info = {
+            "regularMarketPrice": None,
+            "currentPrice": None,
+            "previousClose": 321.0,
+        }
+
+        result = _get_price(ticker)
+
+        self.assertEqual(result, 321.0)
+
+    def test_get_price_returns_none_when_info_empty_or_missing_price(self):
+        for info_payload in ({}, None, {"regularMarketPrice": None}):
+            with self.subTest(info=info_payload):
+                ticker = MagicMock()
+                ticker.info = info_payload
+
+                result = _get_price(ticker)
+
+                self.assertIsNone(result)
+
     def test_get_price_returns_none_on_exception(self):
         class BrokenTicker:
             @property
-            def fast_info(self):
-                raise RuntimeError("fast info failed")
+            def info(self):
+                raise RuntimeError("info failed")
 
         result = _get_price(BrokenTicker())
 
